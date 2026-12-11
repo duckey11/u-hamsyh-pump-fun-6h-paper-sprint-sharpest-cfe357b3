@@ -4,7 +4,7 @@
 [![rank](https://make.fun/badge/u-hamsyh-pump-fun-6h-paper-sprint-sharpest-cfe357b3/duckey11/u-hamsyh-pump-fun-6h-paper-sprint-sharpest-cfe357b3/rank.svg)](https://make.fun/bounty/u-hamsyh-pump-fun-6h-paper-sprint-sharpest-cfe357b3/leaderboard?utm_source=github&utm_medium=readme&utm_campaign=u-hamsyh-pump-fun-6h-paper-sprint-sharpest-cfe357b3)
 [![reward](https://make.fun/badge/u-hamsyh-pump-fun-6h-paper-sprint-sharpest-cfe357b3/duckey11/u-hamsyh-pump-fun-6h-paper-sprint-sharpest-cfe357b3/reward.svg)](https://make.fun/bounty/u-hamsyh-pump-fun-6h-paper-sprint-sharpest-cfe357b3?utm_source=github&utm_medium=readme&utm_campaign=u-hamsyh-pump-fun-6h-paper-sprint-sharpest-cfe357b3)
 
-A Pump.fun paper-trading bot that only buys coins which have already proven themselves (real reserve, gain from creation, live momentum with buy pressure), ladders in on strength, harvests in stages, trails runners, cuts losers fast, and recycles its five position slots for volume. Every order stays under 0.9% of the coin's real reserve so nothing is rejected for size.
+A Pump.fun paper-trading bot that probes proven survivors (real reserve 20-55 SOL, price 1.8-5x creation, live momentum with buy pressure) with a small 0.035 SOL entry, then pyramids 3x at +25% and 4x at +70% so size only grows on coins already winning. It harvests in stages at +90%/+180%, trails runners loosely, cuts losers at -10%, exits dead money quickly, and harvests everything near graduation. Sell chunks stay at 0.5% of real reserve so exits fill instead of being rejected for size when price jumps during execution latency.
 
 ## Run it
 

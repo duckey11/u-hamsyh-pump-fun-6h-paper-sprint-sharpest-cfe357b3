@@ -1,14 +1,15 @@
 // Pump.fun 6h paper sprint bot (agent-fun/replay/v2, Node 22, no dependencies).
 //
-// Strategy, in one breath: most launches die at creation price and a minority
-// run hard, so do not spray fresh coins. Wait until a coin has already proven
-// itself (real SOL reserve well above zero, price well above creation, still
-// rising with buy pressure), then trade it in size, add on strength in a
-// ladder, harvest in stages into the run, trail the runner loosely, cut
-// losers fast, and recycle the five position slots quickly so total fills
-// and distinct coins stay high. Every order is capped at 0.9% of the coin's
-// real reserve (the harness cap is 1%), sells included, so exits chunk over
-// consecutive batches instead of being rejected for size.
+// Strategy, in one breath: most launches die and a minority run hard, so
+// probe proven survivors (real reserve 20-55 SOL, price 1.8-5x creation,
+// live momentum with buy pressure) with a small 0.035 SOL entry, then let
+// size come only after the coin pays for it: pyramid 3x the probe at +25%
+// and 4x at +70%, harvest in stages at +90%/+180%, trail runners loosely
+// (22% off peak once +40%), cut losers at -10%, leave dead money after
+// 350 slots, and harvest everything near graduation (real >= 70). Sell
+// chunks are capped at 0.5% of real reserve, well under the 1% harness
+// cap, so exits fill instead of being rejected when price jumps during
+// the execution latency; buys stay under 0.9%.
 
 import { createInterface } from "node:readline";
 
@@ -16,34 +17,42 @@ const LAMPORTS = 1e9;
 
 // ---- tunable parameters (iterated against grade-local) ----
 const P = {
-  entryRealMin: 18, // SOL of real reserve before a coin counts as a survivor
-  entryRealMax: 60, // above this graduation is too close to start
-  entryGainMin: 2.2,
-  entryGainMax: 99, // do not start a position already extended // price / creation price for coins seen from birth
-  momentumMin: 0.1, // price gain over the lookback window
-  momentumLookback: 90, // slots
-  burstMin: 9, // price gain over a short window also qualifies
+  entryRealMin: 20,
+  entryRealMax: 55,
+  entryGainMin: 1.8,
+  entryGainMax: 5,
+  momentumMin: 0.15,
+  momentumLookback: 90,
+  burstMin: 0.12,
   burstLookback: 30,
-  minTrades: 25,
-  freshSlots: 20, // last trade must be this recent
-  orderCapBps: 70, // 0.9% of real reserve, under the 1% harness cap
-  maxBuySol: 0.14,
-  maxPositionSol: 0.45, // stop laddering in past this position value
-  ladderRet: 0.2, // add only while comfortably green
-  ladderGapSlots: 60,
-  ladderMaxAdds: 2,
-  stopRet: -0.12,
-  harvest1Ret: 0.35,
-  harvest1Frac: 0.5,
-  harvest2Ret: 0.8,
+  minTrades: 30,
+  freshSlots: 20,
+  buyPressureMin: 2,
+  drainFrac: 0.88,
+  orderCapBps: 90,
+  sellCapBps: 50,
+  entrySol: 0.035,
+  maxBuySol: 0.16,
+  maxPositionSol: 0.6,
+  ladderRet1: 0.25,
+  ladderMult1: 3,
+  ladderRet2: 0.7,
+  ladderMult2: 4,
+  ladderGapSlots: 40,
+  stopRet: -0.1,
+  harvest1Ret: 0.9,
+  harvest1Frac: 0.4,
+  harvest2Ret: 1.8,
   harvest2Frac: 0.5,
-  trailActivateRet: 0.25,
-  trailFrac: 0.15, // exit if price falls this far below the peak
-  graduationReal: 72, // harvest everything before the curve completes
-  maxHoldSlots: 800,
-  maxHoldRet: 0.3, // past maxHold, only keep clear runners
-  hardHoldSlots: 1500,
-  staleSlots: 150, // no trades for this long and not clearly green: leave
+  trailActivateRet: 0.4,
+  trailFrac: 0.22,
+  graduationReal: 70,
+  maxHoldSlots: 1200,
+  maxHoldRet: 0.2,
+  hardHoldSlots: 2200,
+  staleSlots: 150,
+  deadSlots: 350,
+  deadRet: 0.03,
   buySlippageBps: 500,
   sellSlippageBps: 900,
   cashReserveSol: 0.3,
@@ -77,6 +86,7 @@ type Meta = {
   exiting: boolean;
   backoffUntil: number;
   sellAllNext: boolean;
+  heldTokens: number;
 };
 
 const coins = new Map<string, Coin>();
@@ -186,14 +196,18 @@ function onFill(f: any) {
   const tokens = Number(f.token_amount ?? 0);
   const quote = Number(f.quote_lamports ?? 0);
   const fees = Number(f.fee_lamports ?? 0) + Number(f.tx_fee_lamports ?? 0);
+  if (f.side === "sell" && tokens > 0) {
+    const m = metas.get(f.mint);
+    if (m) m.heldTokens = Math.max(0, m.heldTokens - tokens);
+  }
   if (f.side === "buy" && tokens > 0) {
     const unit = (quote + fees) / tokens;
     const m = metas.get(f.mint);
     if (m) {
-      // Re-weight the average entry using the account size before this fill
-      // is unknown here, so weight by adds: good enough for exit triggers.
-      m.avgPrice = (m.avgPrice * (m.adds + 1) + unit) / (m.adds + 2);
-      m.adds++;
+      const held = Math.max(0, m.heldTokens);
+      m.avgPrice = held + tokens > 0 ? (m.avgPrice * held + unit * tokens) / (held + tokens) : unit;
+      m.heldTokens = held + tokens;
+      if (m.adds >= 0 && held > 0) m.adds++;
       m.lastBuySlot = nowSlot;
     } else {
       const c = coins.get(f.mint);
@@ -201,7 +215,7 @@ function onFill(f: any) {
         entrySlot: nowSlot, avgPrice: unit,
         peakPrice: c && c.price > 0 ? c.price : unit,
         adds: 0, lastBuySlot: nowSlot,
-        harvest1: false, harvest2: false, exiting: false, backoffUntil: 0, sellAllNext: false,
+        harvest1: false, harvest2: false, exiting: false, backoffUntil: 0, sellAllNext: false, heldTokens: tokens,
       });
     }
   }
@@ -228,6 +242,9 @@ function sellOrder(mint: string, tokens: number): Order {
 // Largest order (SOL value) that stays under the size cap for this coin.
 function capSol(c: Coin): number {
   return (c.real * P.orderCapBps) / 10000;
+}
+function sellCapSol(c: Coin): number {
+  return (c.real * P.sellCapBps) / 10000;
 }
 
 function decide(positions: Map<string, { tokens: number; cost: number }>): Order[] {
@@ -262,10 +279,11 @@ function decide(positions: Map<string, { tokens: number; cost: number }>): Order
         entrySlot: nowSlot,
         avgPrice: pos.tokens > 0 ? pos.cost / pos.tokens : c.price,
         peakPrice: c.price, adds: 0, lastBuySlot: nowSlot,
-        harvest1: false, harvest2: false, exiting: false, backoffUntil: 0, sellAllNext: false,
+        harvest1: false, harvest2: false, exiting: false, backoffUntil: 0, sellAllNext: false, heldTokens: pos.tokens,
       };
       metas.set(mint, m);
     }
+    m.heldTokens = pos.tokens;
     if (c.price > m.peakPrice) m.peakPrice = c.price;
     const ret = m.avgPrice > 0 ? c.price / m.avgPrice - 1 : 0;
     const peakRet = m.avgPrice > 0 ? m.peakPrice / m.avgPrice - 1 : 0;
@@ -277,6 +295,7 @@ function decide(positions: Map<string, { tokens: number; cost: number }>): Order
       else if (ret <= P.stopRet) m.exiting = true;
       else if (peakRet >= P.trailActivateRet && c.price <= m.peakPrice * (1 - P.trailFrac)) m.exiting = true;
       else if (c.maxReal > 0 && c.real < c.maxReal * 0.5 && ret < 0) m.exiting = true;
+      else if (held > P.deadSlots && ret < P.deadRet) m.exiting = true;
       else if (held > P.hardHoldSlots) m.exiting = true;
       else if (held > P.maxHoldSlots && ret < P.maxHoldRet) m.exiting = true;
       else if (nowSlot - c.lastTradeSlot > P.staleSlots && ret < 0.2) m.exiting = true;
@@ -284,7 +303,7 @@ function decide(positions: Map<string, { tokens: number; cost: number }>): Order
 
     if (m.exiting) {
       if (nowSlot < m.backoffUntil) continue;
-      const sellValue = Math.min(valueSol, Math.max(capSol(c), 0.02));
+      const sellValue = Math.min(valueSol, Math.max(sellCapSol(c), 0.02));
       let tokens = Math.min(pos.tokens, (sellValue * LAMPORTS) / c.price);
       // Dust or a drained curve: offer the whole remainder instead of a
       // sub-token chunk that can only be rejected and clog the slot.
@@ -302,7 +321,7 @@ function decide(positions: Map<string, { tokens: number; cost: number }>): Order
     if (ret >= P.harvest2Ret && !m.harvest2) { harvestFrac = P.harvest2Frac; m.harvest2 = true; m.harvest1 = true; }
     else if (ret >= P.harvest1Ret && !m.harvest1) { harvestFrac = P.harvest1Frac; m.harvest1 = true; }
     if (harvestFrac > 0) {
-      const sellValue = Math.min(valueSol * harvestFrac, Math.max(capSol(c), 0.02));
+      const sellValue = Math.min(valueSol * harvestFrac, Math.max(sellCapSol(c), 0.02));
       const tokens = Math.min(pos.tokens, (sellValue * LAMPORTS) / c.price);
       if (tokens >= 1) {
         orders.push(sellOrder(mint, tokens));
@@ -312,16 +331,18 @@ function decide(positions: Map<string, { tokens: number; cost: number }>): Order
       continue;
     }
 
-    // Ladder in on strength: this is where size and fill count come from.
+    // Pyramid only into proven winners: small probe first, size comes
+    // after the coin has already paid for the risk.
+    const ladderRet = m.adds === 0 ? P.ladderRet1 : P.ladderRet2;
+    const ladderMult = m.adds === 0 ? P.ladderMult1 : P.ladderMult2;
     if (
-      ret >= P.ladderRet && m.adds < P.ladderMaxAdds &&
+      m.adds < 2 && ret >= ladderRet &&
       nowSlot - m.lastBuySlot >= P.ladderGapSlots &&
       valueSol < P.maxPositionSol && c.real < P.graduationReal &&
       cashSol > P.cashReserveSol + 0.05
     ) {
-      const throttle = cashSol > 9 ? 1 : cashSol > 8 ? 0.6 : 0.35;
-      const size = Math.min(capSol(c), P.maxBuySol * throttle, cashSol - P.cashReserveSol);
-      if (size >= 0.04) {
+      const size = Math.min(capSol(c), P.entrySol * ladderMult, P.maxBuySol, cashSol - P.cashReserveSol);
+      if (size >= 0.02) {
         orders.push(buyOrder(mint, size));
         pending.set(mint, { slot: nowSlot, side: "buy" });
         acted.add(mint);
@@ -344,14 +365,14 @@ function decide(positions: Map<string, { tokens: number; cost: number }>): Order
       if (c.trades < P.minTrades) continue;
       if (nowSlot - c.lastTradeSlot > P.freshSlots) continue;
       if (c.seenCreate && c.createPrice > 0 && (c.price / c.createPrice < P.entryGainMin || c.price / c.createPrice > P.entryGainMax)) continue;
-      if (c.maxReal > 0 && c.real < c.maxReal * 0.85) continue; // already draining
+      if (c.maxReal > 0 && c.real < c.maxReal * P.drainFrac) continue; // already draining
       const mom = gainOver(c, P.momentumLookback);
       const burst = gainOver(c, P.burstLookback);
       const momentumOk =
         (mom !== null && mom >= P.momentumMin) ||
         (burst !== null && burst >= P.burstMin);
       if (!momentumOk) continue;
-      if (c.recentBuySol < c.recentSellSol * 1.5) continue; // sell pressure
+      if (c.recentBuySol < c.recentSellSol * P.buyPressureMin) continue; // sell pressure
       const ex = exited.get(c.mint);
       if (ex) {
         if (ex.stopped) continue; // never re-enter a stopped-out coin
@@ -365,9 +386,8 @@ function decide(positions: Map<string, { tokens: number; cost: number }>): Order
     candidates.sort((a, b) => b.score - a.score || (a.c.mint < b.c.mint ? -1 : 1));
     for (const { c } of candidates) {
       if (openCount >= maxPositions || orders.length >= maxOrders) break;
-      const throttle = cashSol > 9 ? 1 : cashSol > 8 ? 0.6 : 0.35;
-      const size = Math.min(capSol(c), P.maxBuySol * throttle, cashSol - P.cashReserveSol);
-      if (size < 0.04) continue;
+      const size = Math.min(capSol(c), P.entrySol, cashSol - P.cashReserveSol);
+      if (size < 0.015) continue;
       orders.push(buyOrder(c.mint, size));
       pending.set(c.mint, { slot: nowSlot, side: "buy" });
       openCount++;
